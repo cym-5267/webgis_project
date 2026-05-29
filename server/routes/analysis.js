@@ -2706,7 +2706,24 @@ router.post('/save-report', (req, res) => {
       })
     }
     
-    const filePath = path.join(REPORTS_DIR, filename)
+    // 验证type参数
+    if (type && !['excel', 'csv'].includes(type)) {
+      return res.status(400).json({
+        code: 400,
+        message: '不支持的报告格式，只支持 excel 或 csv'
+      })
+    }
+    
+    // 防止路径遍历攻击
+    const safeFilename = path.basename(filename)
+    if (safeFilename !== filename) {
+      return res.status(400).json({
+        code: 400,
+        message: '文件名包含非法字符'
+      })
+    }
+    
+    const filePath = path.join(REPORTS_DIR, safeFilename)
     
     // 根据类型处理内容
     if (type === 'csv') {
@@ -2719,14 +2736,14 @@ router.post('/save-report', (req, res) => {
     
     const stats = fs.statSync(filePath)
     
-    console.log(`✅ 保存报告文件成功: ${filename} (${(stats.size / 1024).toFixed(2)} KB)`)
+    console.log(`✅ 保存报告文件成功: ${safeFilename} (${(stats.size / 1024).toFixed(2)} KB)`)
     
     res.json({
       code: 200,
       message: '报告文件保存成功',
       data: {
-        filename,
-        path: `/data/data_analysis_results/reports/${filename}`,
+        filename: safeFilename,
+        path: `/data/data_analysis_results/reports/${safeFilename}`,
         size: `${(stats.size / 1024).toFixed(2)} KB`
       }
     })
@@ -2771,7 +2788,23 @@ const pdfUpload = multer({
   }
 })
 
-router.post('/upload-report', pdfUpload.single('file'), (req, res) => {
+router.post('/upload-report', (req, res, next) => {
+  pdfUpload.single('file')(req, res, (err) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          code: 413,
+          message: '文件大小超过限制（最大50MB）'
+        })
+      }
+      return res.status(400).json({
+        code: 400,
+        message: '文件上传失败: ' + err.message
+      })
+    }
+    next()
+  })
+}, (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({
@@ -2806,7 +2839,23 @@ router.post('/upload-report', pdfUpload.single('file'), (req, res) => {
 })
 
 // 上传PDF报告（带元数据，用于图表报表和时序报表）
-router.post('/upload-pdf-report', pdfUpload.single('file'), (req, res) => {
+router.post('/upload-pdf-report', (req, res, next) => {
+  pdfUpload.single('file')(req, res, (err) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          code: 413,
+          message: '文件大小超过限制（最大50MB）'
+        })
+      }
+      return res.status(400).json({
+        code: 400,
+        message: '文件上传失败: ' + err.message
+      })
+    }
+    next()
+  })
+}, (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({
@@ -2815,9 +2864,20 @@ router.post('/upload-pdf-report', pdfUpload.single('file'), (req, res) => {
       })
     }
     
+    // 验证报告类型
+    const validTypes = ['chart_report', 'temporal_report', 'region_comparison']
+    const { type, taskName } = req.body
+    if (type && !validTypes.includes(type)) {
+      // 清理已上传的文件
+      fs.unlinkSync(req.file.path)
+      return res.status(400).json({
+        code: 400,
+        message: `不支持的报告类型: ${type}，支持的类型: ${validTypes.join(', ')}`
+      })
+    }
+    
     const uploadedFile = req.file
     const stats = fs.statSync(uploadedFile.path)
-    const { type, taskName } = req.body
     
     // 正确处理中文文件名
     let originalname = uploadedFile.originalname
@@ -3115,19 +3175,35 @@ router.get('/load-analysis-result/:type/:filename', (req, res) => {
 router.get('/download-report/:filename', (req, res) => {
   try {
     const { filename } = req.params
-    const filePath = path.join(REPORTS_DIR, filename)
     
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).send('文件不存在')
+    // 防止路径遍历攻击
+    const safeFilename = path.basename(filename)
+    if (safeFilename !== filename) {
+      return res.status(400).json({
+        code: 400,
+        message: '文件名包含非法字符'
+      })
     }
     
-    console.log(`📥 下载报告文件: ${filename}`)
+    const filePath = path.join(REPORTS_DIR, safeFilename)
     
-    res.download(filePath, filename)
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({
+        code: 404,
+        message: `文件不存在: ${safeFilename}`
+      })
+    }
+    
+    console.log(`📥 下载报告文件: ${safeFilename}`)
+    
+    res.download(filePath, safeFilename)
   } catch (error) {
     console.error('下载报告失败:', error)
     if (!res.headersSent) {
-      res.status(500).send('下载失败: ' + error.message)
+      res.status(500).json({
+        code: 500,
+        message: '下载失败: ' + error.message
+      })
     }
   }
 })
@@ -3150,7 +3226,7 @@ router.delete('/delete-analysis-result/:type/:filename', (req, res) => {
     } else if (type === 'difference') {
       filePath = path.join(DIFFERENCE_DIR, filename)
       filesToDelete.push(filePath)
-    } else if (type === 'report') {
+    } else if (type === 'report' || type === 'chart_report' || type === 'temporal_report' || type === 'region_comparison') {
       filePath = path.join(REPORTS_DIR, filename)
       filesToDelete.push(filePath)
       
@@ -3165,7 +3241,7 @@ router.delete('/delete-analysis-result/:type/:filename', (req, res) => {
       console.log(`   ❌ 不支持的文件类型: ${type}`)
       return res.status(400).json({
         code: 400,
-        message: '不支持的文件类型'
+        message: `不支持的文件类型: ${type}`
       })
     }
     
